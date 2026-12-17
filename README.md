@@ -113,3 +113,15 @@ points to an installed `@mercuryworkshop/wisp-js` package:
 ```sh
 WISP_JS_DIR=/path/to/node_modules/@mercuryworkshop/wisp-js go test -run Interop ./...
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+The Wisp protocol specification is written by
+[@ading2210](https://github.com/ading2210) and the
+[MercuryWorkshop](https://github.com/MercuryWorkshop) contributors and licensed
+under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). This
+implementation is written from that specification and contains none of its
+text or of wisp-js's code. The interop tests load wisp-js (LGPL-3.0) from a path
+you provide; it is not part of this repository.
