@@ -3,8 +3,10 @@ package wisp
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
+	"os"
 	"syscall"
 	"testing"
 )
@@ -109,6 +111,24 @@ func TestCloseReasonFor(t *testing.T) {
 	for _, c := range cases {
 		if got := closeReasonFor(c.err); got != c.want {
 			t.Errorf("closeReasonFor(%v) = %v, want %v", c.err, got, c.want)
+		}
+	}
+}
+
+func TestStreamCloseReasonFor(t *testing.T) {
+	cases := []struct {
+		err  error
+		want CloseReason
+	}{
+		{io.EOF, CloseVoluntary},
+		{&net.OpError{Op: "read", Err: syscall.ETIMEDOUT}, CloseTransferTimeout},
+		{os.ErrDeadlineExceeded, CloseTransferTimeout},
+		{&net.OpError{Op: "read", Err: syscall.ECONNRESET}, CloseNetworkError},
+		{errors.New("boom"), CloseNetworkError},
+	}
+	for _, c := range cases {
+		if got := streamCloseReasonFor(c.err); got != c.want {
+			t.Errorf("streamCloseReasonFor(%v) = %v, want %v", c.err, got, c.want)
 		}
 	}
 }

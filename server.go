@@ -339,7 +339,7 @@ func (st *serverStream) writeLoop(sock net.Conn) {
 			return
 		case data := <-st.queue:
 			if _, err := sock.Write(data); err != nil {
-				st.conn.closeStream(st, CloseNetworkError, true)
+				st.conn.closeStream(st, streamCloseReasonFor(err), true)
 				return
 			}
 			st.grant()
@@ -366,11 +366,7 @@ func (st *serverStream) readLoop(sock net.Conn) {
 			}
 		}
 		if err != nil {
-			reason := CloseVoluntary
-			if !errors.Is(err, io.EOF) {
-				reason = CloseNetworkError
-			}
-			st.conn.closeStream(st, reason, true)
+			st.conn.closeStream(st, streamCloseReasonFor(err), true)
 			return
 		}
 	}

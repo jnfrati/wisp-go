@@ -3,8 +3,10 @@ package wisp
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"syscall"
 	"time"
@@ -49,7 +51,9 @@ type NetDialer struct {
 	// allow list of hosts and ports.
 	Allow func(typ StreamType, host string, port uint16) bool
 
-	// Timeout limits how long a dial may take. Zero means DefaultDialTimeout.
+	// Timeout limits how long a dial may take. It does not apply to the
+	// connection afterwards: an open stream may stay idle or transfer for as
+	// long as the peers like. Zero means DefaultDialTimeout.
 	Timeout time.Duration
 
 	// Resolver is used for DNS lookups. Nil means net.DefaultResolver.
@@ -187,6 +191,28 @@ func closeReasonFor(err error) CloseReason {
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return CloseTimeout
+	}
+	return CloseNetworkError
+}
+
+// streamCloseReasonFor maps an error on an established destination socket to
+// the reason sent to the client. It differs from closeReasonFor, which
+// describes a failed dial: here a timeout means the kernel gave up on a
+// connection that had been working (retransmissions or keepalive probes went
+// unanswered), which Wisp reports as 0x47 rather than the dial timeout 0x43.
+func streamCloseReasonFor(err error) CloseReason {
+	var closeErr *CloseError
+	switch {
+	case errors.Is(err, io.EOF):
+		return CloseVoluntary
+	case errors.As(err, &closeErr):
+		return closeErr.Reason
+	case errors.Is(err, syscall.ETIMEDOUT), errors.Is(err, os.ErrDeadlineExceeded):
+		return CloseTransferTimeout
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return CloseTransferTimeout
 	}
 	return CloseNetworkError
 }

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -392,4 +393,137 @@ func TestServeConnEndsWhenContextIsCanceled(t *testing.T) {
 		// The open may race the close; a later read must fail either way.
 		<-client.done
 	}
+}
+
+// TestLongTransfersOutliveDialTimeout checks that NetDialer.Timeout bounds
+// only the dial. A destination that streams for longer than the timeout, or
+// stays quiet for longer than it before sending, must not lose the stream.
+func TestLongTransfersOutliveDialTimeout(t *testing.T) {
+	const dialTimeout = 150 * time.Millisecond
+	dialer := &NetDialer{AllowLoopback: true, Timeout: dialTimeout}
+	client := dialClient(t, startWisp(t, &Server{Dialer: dialer}))
+
+	serve := func(t *testing.T, handle func(net.Conn)) uint16 {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ln.Close() })
+		go func() {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			handle(conn)
+		}()
+		return uint16(ln.Addr().(*net.TCPAddr).Port)
+	}
+
+	t.Run("slow stream", func(t *testing.T) {
+		const chunks = 10
+		port := serve(t, func(c net.Conn) {
+			for i := 0; i < chunks; i++ {
+				time.Sleep(60 * time.Millisecond) // 600ms in total, 4x the timeout
+				c.Write([]byte("0123456789"))
+			}
+		})
+		st, err := client.Open(StreamTCP, "127.0.0.1", port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(st)
+		if err != nil || len(got) != chunks*10 {
+			t.Fatalf("read %d bytes, err = %v; want %d bytes and no error", len(got), err, chunks*10)
+		}
+	})
+
+	t.Run("idle then data", func(t *testing.T) {
+		port := serve(t, func(c net.Conn) {
+			time.Sleep(4 * dialTimeout)
+			c.Write([]byte("late"))
+		})
+		st, err := client.Open(StreamTCP, "127.0.0.1", port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(st)
+		if err != nil || string(got) != "late" {
+			t.Fatalf("read %q, err = %v; want \"late\" and no error", got, err)
+		}
+	})
+
+	t.Run("idle then write", func(t *testing.T) {
+		// The client side stays quiet past the timeout, then sends.
+		port := serve(t, func(c net.Conn) { io.Copy(c, c) })
+		st, err := client.Open(StreamTCP, "127.0.0.1", port)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(4 * dialTimeout)
+		if _, err := st.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(st, buf); err != nil || string(buf) != "ping" {
+			t.Fatalf("echo = %q, err = %v", buf, err)
+		}
+	})
+}
+
+// TestLongTransferSurvivesPingIntervals checks the WebSocket read deadline
+// while a stream keeps the server's writer busy for many ping intervals.
+func TestLongTransferSurvivesPingIntervals(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	const total = 8 << 20
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		chunk := make([]byte, 32<<10)
+		for sent := 0; sent < total; sent += len(chunk) {
+			conn.Write(chunk)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	ts := httptest.NewServer(&Handler{
+		Server:       &Server{Dialer: loopbackDialer},
+		PingInterval: 50 * time.Millisecond,
+	})
+	t.Cleanup(ts.Close)
+	client := dialClient(t, "ws"+strings.TrimPrefix(ts.URL, "http")+"/wisp/")
+	st, err := client.Open(StreamTCP, "127.0.0.1", uint16(ln.Addr().(*net.TCPAddr).Port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := io.Copy(io.Discard, st)
+	if err != nil || n != total {
+		t.Fatalf("read %d of %d bytes, err = %v", n, total, err)
+	}
+}
+
+// timedOutConn is a destination socket the kernel gave up on.
+type timedOutConn struct{ net.Conn }
+
+func (timedOutConn) Read([]byte) (int, error) {
+	return 0, &net.OpError{Op: "read", Err: syscall.ETIMEDOUT}
+}
+func (timedOutConn) Close() error { return nil }
+
+type timedOutDialer struct{}
+
+func (timedOutDialer) DialStream(context.Context, StreamType, string, uint16) (net.Conn, error) {
+	return timedOutConn{}, nil
+}
+
+func TestEstablishedSocketTimeoutIsTransferTimeout(t *testing.T) {
+	raw, _ := dialRaw(t, startWisp(t, &Server{Dialer: timedOutDialer{}}))
+	raw.send(ConnectPacket(1, ConnectPayload{StreamType: StreamTCP, Port: 80, Hostname: "example.com"}))
+	raw.expectClose(1, CloseTransferTimeout)
 }
